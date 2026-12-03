@@ -4,6 +4,16 @@ App R Shiny que diz se o docente atinge a pontuação de credenciamento a partir
 
 **Site:** https://joaomatoso.shinyapps.io/credenciamento-ppge/ (pede usuário e senha).
 
+## Autores
+
+| Nome | RA |
+|---|---|
+| Artur de Araújo Pan | 245001 |
+| João Vitor Matoso Alvarenga | 273598 |
+| João Vitor Saes Casagrande | 175886 |
+| Mateus Parreiras Gratagliano Farah | 254775 |
+| Pedro Blumtritt Campoi | 184278 |
+
 ## O que o site faz
 
 O docente sobe o currículo Lattes (`.xml` ou o `.zip` baixado da Plataforma Lattes) e o app:
