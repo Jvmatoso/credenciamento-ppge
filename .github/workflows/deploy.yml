@@ -1,0 +1,68 @@
+name: deploy
+
+# Publica no shinyapps.io depois que os testes passam na main (ou à mão, em
+# Actions > deploy > Run workflow). Credenciais só nos secrets do repositório.
+on:
+  workflow_run:
+    workflows: [testes]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  shinyapps:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+          r-version: renv
+      - uses: r-lib/actions/setup-renv@v2
+
+      # O shinyapps.io lê as variáveis do .Renviron que vai junto com o app.
+      # Ele é gerado aqui, a partir dos secrets, e nunca entra no Git.
+      - name: Gerar .Renviron
+        env:
+          APP_USUARIO: ${{ secrets.APP_USUARIO }}
+          APP_SENHA: ${{ secrets.APP_SENHA }}
+          APP_GITHUB_TOKEN: ${{ secrets.APP_GITHUB_TOKEN }}
+          APP_GITHUB_REPO: ${{ secrets.APP_GITHUB_REPO }}
+        run: |
+          for v in APP_USUARIO APP_SENHA; do
+            [ -n "${!v}" ] || { echo "::error::Falta o secret $v"; exit 1; }
+          done
+          umask 077
+          : > .Renviron
+          for v in APP_USUARIO APP_SENHA APP_GITHUB_TOKEN APP_GITHUB_REPO; do
+            if [ -n "${!v}" ]; then printf "%s='%s'\n" "$v" "${!v}" >> .Renviron; fi
+          done
+
+      - name: Publicar no shinyapps.io
+        env:
+          SHINYAPPS_CONTA: ${{ secrets.SHINYAPPS_CONTA }}
+          SHINYAPPS_TOKEN: ${{ secrets.SHINYAPPS_TOKEN }}
+          SHINYAPPS_SECRET: ${{ secrets.SHINYAPPS_SECRET }}
+          APP_NOME: ${{ vars.APP_NOME || 'credenciamento-ppge' }}
+        run: |
+          Rscript -e '
+            rsconnect::setAccountInfo(name = Sys.getenv("SHINYAPPS_CONTA"),
+                                      token = Sys.getenv("SHINYAPPS_TOKEN"),
+                                      secret = Sys.getenv("SHINYAPPS_SECRET"))
+            rsconnect::deployApp(
+              appName = Sys.getenv("APP_NOME"),
+              appTitle = "Credenciamento Docente PPGE",
+              appFiles = c("app.R", "R", "data/sjr.sqlite", "renv.lock", ".Renviron"),
+              forceUpdate = TRUE, launch.browser = FALSE)'
+
+      - name: Apagar .Renviron
+        if: always()
+        run: rm -f .Renviron

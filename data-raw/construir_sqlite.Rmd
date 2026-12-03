@@ -1,0 +1,304 @@
+---
+title: "Nota das revistas a partir do SJR"
+subtitle: "Construção de data/sjr.sqlite"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  pasta: "data-raw/sjr_csv"
+  destino: "data/sjr.sqlite"
+---
+
+```{r setup, include = FALSE}
+# Erros param a construção (o knitr, sozinho, seguiria em frente).
+knitr::opts_chunk$set(error = FALSE, message = FALSE, connection = "con")
+knitr::opts_knit$set(sql.max.print = 30)  # mostra as 27 áreas inteiras
+raiz <- normalizePath("..", winslash = "/")  # este arquivo fica em data-raw/
+no_projeto <- function(p) if (grepl("^([A-Za-z]:)?[/\\\\]", p)) p else file.path(raiz, p)
+```
+
+Este documento transforma os CSVs do SJR (Scimago Journal Rank), baixados à mão
+em `data-raw/sjr_csv/`, no banco `data/sjr.sqlite` que o site usa. A leitura dos
+arquivos é feita em R; toda a manipulação que leva à nota de cada revista é
+feita em **SQL**, sobre o próprio SQLite.
+
+**Regra da nota da revista** (de 0 a 1, contínua):
+
+1. Em cada área do SJR, vale o **maior SJR** que a revista teve no período.
+2. Dentro da área, a nota é a **distribuição empírica acumulada** desse SJR
+   (quartil empírico acumulado):
+   `Fn(SJR) = (revistas da área com SJR <= o da revista) / (revistas da área)`.
+   A revista de maior SJR vale 1 e a de menor vale `1/n`; empatadas têm a
+   mesma nota. Só a posição no ranking importa, não a distância entre os SJR.
+3. Revista em mais de uma área fica com a **maior** nota.
+4. Revista sem SJR no período não recebe nota (no site, vale 0).
+
+Para gerar: botão **Knit** no RStudio, ou
+`rmarkdown::render("data-raw/construir_sqlite.Rmd")` a partir da raiz do projeto.
+
+# 1. Leitura dos CSVs (R)
+
+Funções do projeto: período e áreas (`R/config.R`), nomes de coluna
+(`R/aliases.R`), normalização de nome e ISSN (`R/match.R`) e leitura dos CSVs
+(`data-raw/ler_sjr.R`).
+
+```{r carregar}
+if (!exists("CONFIG")) source(file.path(raiz, "R", "config.R"), local = TRUE, encoding = "UTF-8")
+for (f in c("R/aliases.R", "R/match.R", "data-raw/ler_sjr.R")) {
+  source(file.path(raiz, f), local = TRUE, encoding = "UTF-8")
+}
+ano_inicial <- CONFIG$sjr_ano_inicial
+ano_final <- CONFIG$sjr_ano_final
+c(ano_inicial = ano_inicial, ano_final = ano_final, areas = length(CONFIG$sjr_areas))
+```
+
+Cada CSV é uma área em um ano. A construção só segue se estiverem todos os
+arquivos do período.
+
+```{r ler}
+sjr <- ler_pasta_sjr(no_projeto(params$pasta))
+faltam <- faltantes_sjr(sjr, seq(ano_inicial, ano_final))
+if (nrow(faltam) > 0) {
+  stop("Faltam ", nrow(faltam), " arquivo(s) do SJR. Rode data-raw/baixar_sjr.R para ver quais.")
+}
+for (col in c("editora", "pais")) if (is.null(sjr[[col]])) sjr[[col]] <- NA_character_
+if (is.null(sjr$sjr)) sjr$sjr <- NA_real_
+```
+
+O nome normalizado e o ISSN usam as mesmas funções que o site aplica ao Lattes
+(assim os dois lados casam). Com isso, as linhas brutas vão para o SQLite:
+
+- `sjr_bruto`: uma linha por revista, área e ano;
+- `issn_bruto`: um ISSN por linha (impresso e eletrônico).
+
+```{r gravar-bruto}
+sjr$title_norm <- normalizar_titulo(sjr$titulo)
+destino <- no_projeto(params$destino)
+tmp <- paste0(destino, ".tmp")  # só substitui o banco no fim, se tudo der certo
+unlink(tmp)
+con <- DBI::dbConnect(RSQLite::SQLite(), tmp)
+DBI::dbWriteTable(con, "sjr_bruto",
+                  sjr[c("sourceid", "titulo", "title_norm", "editora", "pais", "sjr", "ano", "area")])
+DBI::dbWriteTable(con, "issn_bruto", issn_por_linha(sjr))
+```
+
+```{sql visao-geral}
+SELECT ano,
+       COUNT(DISTINCT area)     AS areas,
+       COUNT(*)                 AS linhas,
+       COUNT(DISTINCT sourceid) AS revistas,
+       SUM(sjr IS NULL)         AS sem_sjr
+FROM sjr_bruto
+GROUP BY ano
+ORDER BY ano
+```
+
+# 2. Nota das revistas (SQL)
+
+## 2.1 Maior SJR de cada revista em cada área
+
+Uma revista aparece uma vez por ano em cada área. Fica o maior SJR do período;
+linhas sem SJR não entram.
+
+```{sql area-sjr}
+CREATE TABLE area_sjr AS
+SELECT sourceid, area, MAX(sjr) AS sjr_max
+FROM sjr_bruto
+WHERE sjr IS NOT NULL
+  AND ano BETWEEN ?ano_inicial AND ?ano_final
+GROUP BY sourceid, area
+```
+
+## 2.2 Revistas e SJR de cada área
+
+```{sql ver-areas}
+SELECT area,
+       COUNT(*)     AS revistas,
+       MIN(sjr_max) AS menor,
+       MAX(sjr_max) AS maior
+FROM area_sjr
+GROUP BY area
+ORDER BY area
+```
+
+## 2.3 Nota da revista em cada área
+
+A nota é a distribuição empírica acumulada do SJR dentro da área:
+`CUME_DIST()` dá, para cada revista, a fração das revistas da área com SJR
+menor ou igual ao dela (empates contam juntos). A posição (`rank`, 1 = maior
+SJR; empate fica com a melhor posição) é só informativa: o site a mostra na
+busca.
+
+```{sql nota-area}
+CREATE TABLE nota_area AS
+SELECT sourceid,
+       area,
+       sjr_max,
+       RANK()      OVER (PARTITION BY area ORDER BY sjr_max DESC) AS rank,
+       COUNT(*)    OVER (PARTITION BY area)                       AS n,
+       CUME_DIST() OVER (PARTITION BY area ORDER BY sjr_max)      AS nota
+FROM area_sjr
+```
+
+## 2.4 Revista em várias áreas: fica a maior nota
+
+Empate de nota entre áreas: vence a de maior SJR e, depois, a primeira em
+ordem alfabética.
+
+```{sql journal-nota}
+CREATE TABLE journal_nota AS
+SELECT sourceid, nota, area, sjr_max, rank, n
+FROM (
+  SELECT *,
+         ROW_NUMBER() OVER (PARTITION BY sourceid
+                            ORDER BY nota DESC, sjr_max DESC, area) AS ordem
+  FROM nota_area
+)
+WHERE ordem = 1
+ORDER BY sourceid
+```
+
+# 3. Tabelas para o site (SQL)
+
+## 3.1 Revistas
+
+Uma linha por revista (inclusive as sem SJR, para a busca por nome), com o
+nome, a editora e o país do ano mais recente em que aparece.
+
+```{sql journal}
+CREATE TABLE journal AS
+SELECT sourceid, titulo, title_norm, editora, pais
+FROM (
+  SELECT *,
+         ROW_NUMBER() OVER (PARTITION BY sourceid ORDER BY ano DESC, rowid) AS ordem
+  FROM sjr_bruto
+)
+WHERE ordem = 1
+ORDER BY sourceid
+```
+
+## 3.2 ISSNs
+
+Cada ISSN (impresso e eletrônico, de todos os anos) aponta para a revista. É
+por ele que o site casa primeiro o artigo do Lattes com o SJR.
+
+```{sql journal-issn}
+CREATE TABLE journal_issn AS
+SELECT DISTINCT issn, sourceid
+FROM issn_bruto
+```
+
+## 3.3 Período e data da construção
+
+```{sql meta}
+CREATE TABLE meta AS
+SELECT 'ano_inicial' AS chave, CAST(?ano_inicial AS TEXT) AS valor
+UNION ALL SELECT 'ano_final', CAST(?ano_final AS TEXT)
+UNION ALL SELECT 'construido_em', date('now', 'localtime')
+```
+
+# 4. Conferência
+
+## 4.1 Em cada área, a maior nota é 1 e a menor é pelo menos 1/n
+
+```{sql conferir-areas}
+SELECT area,
+       COUNT(*)            AS revistas,
+       MIN(nota)           AS menor_nota,
+       MAX(nota)           AS maior_nota,
+       ROUND(AVG(nota), 3) AS nota_media
+FROM nota_area
+GROUP BY area
+ORDER BY area
+```
+
+```{r conferir}
+q <- function(sql) DBI::dbGetQuery(con, sql)
+areas <- q("SELECT area, MIN(nota) AS menor, MAX(nota) AS maior, COUNT(*) AS n
+             FROM nota_area GROUP BY area")
+stopifnot(
+  "toda área tem uma revista com nota 1" = all(abs(areas$maior - 1) < 1e-12),
+  "a menor nota da área é pelo menos 1/n" = all(areas$menor >= 1 / areas$n - 1e-12),
+  "nenhuma nota vazia ou fora de (0, 1]" =
+    q("SELECT COUNT(*) AS n FROM journal_nota WHERE nota IS NULL OR nota <= 0 OR nota > 1")$n == 0,
+  "uma linha por revista" =
+    q("SELECT COUNT(*) - COUNT(DISTINCT sourceid) AS n FROM journal_nota")$n == 0,
+  "toda revista com nota está em journal" =
+    q("SELECT COUNT(*) AS n FROM journal_nota WHERE sourceid NOT IN (SELECT sourceid FROM journal)")$n == 0
+)
+```
+
+## 4.2 Tamanho das tabelas
+
+```{sql tamanhos}
+SELECT 'journal' AS tabela, COUNT(*) AS linhas FROM journal
+UNION ALL SELECT 'journal_issn', COUNT(*) FROM journal_issn
+UNION ALL SELECT 'journal_nota', COUNT(*) FROM journal_nota
+UNION ALL SELECT 'revistas sem SJR no período (nota 0 no site)',
+                 COUNT(*) FROM journal WHERE sourceid NOT IN (SELECT sourceid FROM journal_nota)
+```
+
+## 4.3 Como as notas se distribuem
+
+```{sql faixas}
+SELECT CASE WHEN nota >= 0.75 THEN '0,75 a 1'
+            WHEN nota >= 0.50 THEN '0,50 a 0,75'
+            WHEN nota >= 0.25 THEN '0,25 a 0,50'
+            WHEN nota >= 0.10 THEN '0,10 a 0,25'
+            ELSE 'abaixo de 0,10'
+       END      AS faixa,
+       COUNT(*) AS revistas
+FROM journal_nota
+GROUP BY faixa
+ORDER BY MIN(nota) DESC
+```
+
+## 4.4 Exemplos
+
+```{sql exemplos}
+SELECT j.titulo, ROUND(n.nota, 3) AS nota, n.area, n.sjr_max, n.rank, n.n
+FROM journal_nota n
+JOIN journal j ON j.sourceid = n.sourceid
+ORDER BY n.sjr_max DESC
+LIMIT 10
+```
+
+# 5. Finalização
+
+As tabelas intermediárias saem do banco; ficam só as que o site lê
+(`journal`, `journal_issn`, `journal_nota` e `meta`), com índices para a busca
+ser rápida.
+
+```{sql limpar-1}
+DROP TABLE sjr_bruto
+```
+
+```{sql limpar-2}
+DROP TABLE issn_bruto
+```
+
+```{sql limpar-3}
+DROP TABLE area_sjr
+```
+
+```{sql limpar-4}
+DROP TABLE nota_area
+```
+
+```{r indices}
+for (sql in c(
+  "CREATE UNIQUE INDEX ix_journal ON journal (sourceid)",
+  "CREATE INDEX ix_journal_norm ON journal (title_norm)",
+  "CREATE INDEX ix_issn ON journal_issn (issn)",
+  "CREATE UNIQUE INDEX ix_nota ON journal_nota (sourceid)"
+)) DBI::dbExecute(con, sql)
+DBI::dbExecute(con, "VACUUM")
+DBI::dbDisconnect(con)
+if (!file.rename(tmp, destino)) {
+  file.copy(tmp, destino, overwrite = TRUE)
+  unlink(tmp)
+}
+```
+
+Banco pronto em `` `r params$destino` ``.

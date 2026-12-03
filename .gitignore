@@ -1,0 +1,16 @@
+.Renviron
+app.sqlite
+data-raw/sjr_csv/
+*.credenciais
+# Lattes reais não entram no Git
+/*.xml
+/*.zip
+.Rproj.user/
+.Rhistory
+.RData
+.Rproj.user
+renv/library/
+renv/staging/
+
+# Saída do knit do Rmd (gerada localmente)
+data-raw/*.html

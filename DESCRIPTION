@@ -1,0 +1,26 @@
+Type: project
+Title: Credenciamento Docente PPGE
+Description: App Shiny de credenciamento docente pelo percentil SJR.
+Imports:
+    shiny,
+    bslib,
+    shinymanager,
+    scrypt,
+    DBI,
+    RSQLite,
+    dbplyr,
+    xml2,
+    readr,
+    dplyr,
+    stringi,
+    stringdist,
+    DT,
+    writexl,
+    later,
+    httr2,
+    openssl,
+    rsconnect,
+    testthat,
+    withr,
+    knitr,
+    rmarkdown
